@@ -1,0 +1,16 @@
+<idea-plugin dynamic="true">
+    <id>dev.vlanse.glmr.bridge</id>
+    <name>GLMR Bridge</name>
+    <vendor url="https://github.com/vlanse">vlanse</vendor>
+    <description><![CDATA[
+        Lets the <a href="https://github.com/vlanse/glmr">GLMR</a> dashboard open GitLab merge requests in this IDE.
+        No UI: adds a loopback-only endpoint on the IDE built-in server that hands a merge request over to the bundled GitLab plugin.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>org.jetbrains.plugins.gitlab</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <httpRequestHandler implementation="dev.vlanse.glmr.bridge.GlmrBridgeService"/>
+    </extensions>
+</idea-plugin>
