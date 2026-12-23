@@ -43,7 +43,17 @@ final class GitLabBridge {
         }
     }
 
-    static void openMergeRequest(Project project, String iid, Checkout checkout, Consumer<String> warnings) {
+    // a merge request to open; everything the GitLab plugin needs for it is resolved when the request is made
+    interface Request {
+        void open(Project project, Consumer<String> warnings);
+    }
+
+    static Request request(String iid, Checkout checkout) {
+        Opener opener = Opener.create(GitLabBridge.class.getClassLoader(), iid, checkout);
+        return (project, warnings) -> open(project, opener, warnings);
+    }
+
+    private static void open(Project project, Opener opener, Consumer<String> warnings) {
         ClassLoader loader = GitLabBridge.class.getClassLoader();
         Class<?> projectVmClass = load(loader, PROJECT_VM);
         Object projectVm = project.getService(projectVmClass);
@@ -52,11 +62,10 @@ final class GitLabBridge {
         }
 
         Class<?> function1 = load(loader, FUNCTION1);
-        Opener opener = Opener.create(loader, iid, checkout, warnings);
         Object action = Proxy.newProxyInstance(loader, new Class<?>[]{function1}, (proxy, method, args) -> {
             switch (method.getName()) {
                 case "invoke":
-                    return opener.apply(args[0]);
+                    return opener.apply(args[0], warnings);
                 case "equals":
                     return proxy == args[0];
                 case "hashCode":
@@ -105,7 +114,7 @@ final class GitLabBridge {
             } else {
                 activate.invoke(projectVm, args);
             }
-            LOG.info("glmr bridge: merge request " + iid + " requested in " + project.getName() + " (checkout=" + checkout + ")");
+            LOG.info("glmr bridge: merge request " + opener.iid + " requested in " + project.getName() + " (checkout=" + opener.checkout + ")");
         } catch (IllegalAccessException e) {
             throw unsupported("activateAndAwaitProject is not accessible: " + e);
         } catch (InvocationTargetException e) {
@@ -219,19 +228,19 @@ final class GitLabBridge {
 
     private static final class Opener {
         private final String iid;
+        private final Checkout checkout;
         private final Object unit;
-        private final Consumer<String> warnings;
         private final Method infoAndDiff;
         private final Method details;
         private final Object place;
         private final Method timeline;
         private final Switcher switcher;
 
-        private Opener(String iid, Object unit, Consumer<String> warnings, Method infoAndDiff, Method details, Object place,
+        private Opener(String iid, Checkout checkout, Object unit, Method infoAndDiff, Method details, Object place,
                        Method timeline, Switcher switcher) {
             this.iid = iid;
+            this.checkout = checkout;
             this.unit = unit;
-            this.warnings = warnings;
             this.infoAndDiff = infoAndDiff;
             this.details = details;
             this.place = place;
@@ -239,7 +248,7 @@ final class GitLabBridge {
             this.switcher = switcher;
         }
 
-        static Opener create(ClassLoader loader, String iid, Checkout checkout, Consumer<String> warnings) {
+        static Opener create(ClassLoader loader, String iid, Checkout checkout) {
             Class<?> vm = load(loader, CONNECTED_VM);
             Object unit;
             try {
@@ -260,10 +269,10 @@ final class GitLabBridge {
                 }
                 place = enumConstant(details.getParameterTypes()[1], "ACTION");
             }
-            return new Opener(iid, unit, warnings, infoAndDiff, details, place, timeline, Switcher.create(vm, checkout));
+            return new Opener(iid, checkout, unit, infoAndDiff, details, place, timeline, Switcher.create(vm, checkout));
         }
 
-        Object apply(Object connectedVm) {
+        Object apply(Object connectedVm, Consumer<String> warnings) {
             try {
                 if (switcher.inWorktree(connectedVm, iid, warnings)) {
                     switcher.worktree.invoke(connectedVm, iid);

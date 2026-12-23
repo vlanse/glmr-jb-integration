@@ -11,6 +11,7 @@ Base URL: `http://localhost:<port>/api/glmr`, where `<port>` is the IDE built-in
 |---|---|
 | `GET /ping` | `200 {"version":"…"}` |
 | `GET /mr?project=<abs path>&iid=<n>[&checkout=none\|branch\|worktree]` | `200 {"status":"ok"}`: the Merge Requests tool window opens with the merge request and its diff, and the IDE comes to the front |
+| same, the project is not open yet | `200 {"status":"ok","opening":true}`: the IDE opens the project the way it does for the user, then the merge request opens in it |
 
 `checkout` tells what to do with the merge request branch, `none` by default:
 
@@ -22,10 +23,10 @@ Base URL: `http://localhost:<port>/api/glmr`, where `<port>` is the IDE built-in
 
 Checking out runs on the IDE's terms after the response: `200` only means it has started, and the IDE reports problems in its own notifications.
 
-Errors: `400` bad parameters, `409 {"error":"project is not open"}`, `422 {"error":…}` GitLab plugin missing or unsupported, `500 {"error":…}` unexpected.
-A `404` on `/api/glmr/*` means the plugin is not installed in this IDE.
+Errors: `400` bad parameters, `404 {"error":…}` there is no such project directory, `422 {"error":…}` GitLab plugin missing or unsupported, `500 {"error":…}` unexpected.
+A plain `404` for `/api/glmr/*` means the plugin is not installed in this IDE.
 
-The project must already be open in the IDE and connected to GitLab (`Settings | Version Control | GitLab`); the plugin never opens projects.
+The project must be connected to GitLab in the IDE (`Settings | Version Control | GitLab`). A project that is not open yet is opened by the IDE itself, with its usual dialogs for a new project; `200` only means the opening has started, and when it does not happen the IDE says so in a notification.
 
 ## Build
 

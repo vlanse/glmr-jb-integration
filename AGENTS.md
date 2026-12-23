@@ -23,7 +23,7 @@ JAVA_HOME=<IDE>/Contents/jbr/Contents/Home ./gradlew buildPlugin   # build/distr
 - `src/main/resources/META-INF/pluginIcon.svg` — the icon; it is picked up by this name (a dark variant would be `pluginIcon_dark.svg`).
 - `src/main/java/dev/vlanse/glmr/bridge/GlmrBridgeService.java` — the HTTP handler: routing, parameters, status codes, bringing the IDE to the front, notifications.
 - `src/main/java/dev/vlanse/glmr/bridge/GitLabBridge.java` — the reflection into the GitLab plugin: method lookup, the action proxy, checkout modes.
-- `src/main/java/dev/vlanse/glmr/bridge/Projects.java` — finding an open project by path.
+- `src/main/java/dev/vlanse/glmr/bridge/Projects.java` — finding an open project by path and opening a project that is not open yet.
 
 ## Design rules
 
@@ -43,6 +43,7 @@ JAVA_HOME=<IDE>/Contents/jbr/Contents/Home ./gradlew buildPlugin   # build/distr
 - Kotlin API renames seen in GoLand 2026.3.2: `ModalityState.anyModality()` became `any()`; use `ModalityState.defaultModalityState()`, which exists everywhere. `ReadAction.compute` is deprecated: use `ApplicationManager.getApplication().runReadAction(Computable)`.
 - The classes are compiled with `--release 17`; no Kotlin stdlib is bundled.
 - GoLand 2026.3.2 keeps `product-info.json` in `Contents/Resources/` (earlier layouts had it directly in `Contents/`); IntelliJ Platform Gradle Plugin 2.20.1 looks in both.
+- `Notification` has no `notify()` without arguments. From Java, `notification.notify()` compiles but binds to `Object.notify()` and fails at runtime with `IllegalMonitorStateException: current thread is not owner`. Use `Notifications.Bus.notify(notification)` for a notification without a project.
 - The artifact is `build/distributions/glmr-jb-integration-<version>.zip` (about 16 KB): `glmr-jb-integration/lib/glmr-jb-integration-<version>.jar` with the descriptor, the icon and the classes. "Install Plugin from Disk" extracts it to `~/Library/Application Support/JetBrains/<IDE><version>/plugins/glmr-jb-integration/` on macOS.
 
 ## How the IDE side works
@@ -56,6 +57,7 @@ Verified in GoLand 2026.3 unless stated otherwise.
   - `org.jetbrains.plugins.gitlab.mergerequest.ui.GitLabConnectedProjectViewModel`: `openMergeRequestInfoAndDiff(String)` (fallback: `openMergeRequestDetails(String, place, boolean)` and `openMergeRequestTimeline(String, boolean)` on the EDT), `checkoutMergeRequest(String)`, `checkoutMergeRequestInNewWorktree(String)`, `isCheckedOut(String)` and `getCanCheckoutInNewWorktree()`. The iid is the plain number as a string.
   - The GitLab plugin has no external entry point of its own — no protocol command, no URL handler — which is why this plugin exists.
 - **Checkout is done by the IDE**: `git fetch`, then the branch is checked out or a worktree is added under `<IDE system directory>/tmp/reviewWorktrees/<project>_MR_<iid>`, which the IDE opens as a project with the merge request shown by its own callback. When the branch is already checked out in another worktree, the IDE asks what to do. `isCheckedOut` follows the IDE's repository state and lags a few seconds behind a branch switch made by git outside the IDE.
+- **Opening a project** (since 0.1.8). `ProjectUtil.openOrImport(Path, Project, boolean)` (static) opens a directory — including one that is not a project yet: the IDE shows its trust dialog and creates `.idea`. Do not use `openProject(String, Project, boolean)` for that: in GoLand 2026.3.2 it is an instance method of the Kotlin object `ProjectUtil.INSTANCE`, it needs an existing project and fails with "Cannot load … DotIdeaProjectStoreDescriptor … The file does not exist" on a plain directory; the bridge keeps it only as a fallback for older IDEs. The call runs on the EDT; the HTTP response is sent before it. An untrusted project answers "Project is not trusted, aborting" in the log and returns null. The GitLab plugin connects to an already known project in about 5 s and to a project opened for the first time in about a minute; `activateAndAwaitProject` waits for it.
 - **Bringing the IDE to the front on macOS.** In-process `requestForeground` and `toFront` do not activate a background app; the bridge runs `open -a <IDE>.app` (LaunchServices) instead, taking the app path from `PathManager.getHomePath()`.
 - **Project tabs.** A project opened through the OS gets a frame of its own; whether it becomes a tab of the existing window is up to the native window tabs of macOS, not to this plugin.
 - **Updates.** The IDE ignores `updatePluginsUrl`. It matches an installed plugin by id against the repositories listed in *Manage Plugin Repositories* and stores the source in `options/pluginUpdateSources.xml`; until a repository lists the plugin it shows "Unable to identify where … was installed from".
@@ -68,9 +70,12 @@ Against the running IDE, with a project that has a GitLab remote and a merge req
 ```sh
 curl "http://localhost:63342/api/glmr/ping"
 curl "http://localhost:63342/api/glmr/mr?project=<abs path>&iid=<n>"                    # 200, the merge request opens
+curl "http://localhost:63342/api/glmr/mr?project=<closed project>&iid=<n>"              # 200 {"opening":true}, the IDE opens the project, then the merge request
 curl "http://localhost:63342/api/glmr/mr?project=<abs path>&iid=<n>&checkout=branch"    # the IDE checks the branch out
 curl "http://localhost:63342/api/glmr/mr?project=<abs path>&iid=<n>&checkout=worktree"  # the IDE opens a worktree
 ```
+
+- The trust dialog is checked with a directory the IDE has never seen (a fresh clone without `.idea`): ask the user to answer "Don't Open" once — nothing opens, a "GLMR Bridge" balloon appears — and "Trust Project" the second time.
 
 - Install a new build with `Settings | Plugins | ⚙ | Install Plugin from Disk…`. Do not restart the IDE: an agent session may be running inside it, and the plugin does not need it.
 - The IDE log has `glmr bridge: …` lines and the load and unload events of the plugin (`DynamicPlugins`). On macOS it is `~/Library/Logs/JetBrains/<IDE><version>/idea.log`.
@@ -78,7 +83,7 @@ curl "http://localhost:63342/api/glmr/mr?project=<abs path>&iid=<n>&checkout=wor
 - `checkout=branch` and `checkout=worktree` change the working tree of a real project. Run them only when the user asks, and agree on how to restore the project afterwards.
 - Before a reflective call is shipped, check the target methods against the real jars: load them with a plain JVM (`<IDE>/Contents/jbr/Contents/Home/bin/java`) and list the methods by name.
 
-What was verified with 0.1.6 in GoLand 2026.3.2: `ping`; bad parameters → `400`; unknown endpoint → `404`; project not open → `409`; a merge request opens in 4 ms; `checkout=branch` switches the project in 5 s and is a no-op when the branch is current; `checkout=worktree` creates the worktree and opens the project in 4 s; install and upgrade without restart; the IDE comes to the front in 0.5 s.
+What was verified in GoLand 2026.3.2: with 0.1.6 — `ping`; bad parameters → `400`; unknown endpoint → `404`; a merge request opens in 4 ms; `checkout=branch` switches the project in 5 s and is a no-op when the branch is current; `checkout=worktree` creates the worktree and opens the project in 4 s; install and upgrade without restart; the IDE comes to the front in 0.5 s. With 0.1.8 — an unknown directory → `404`; a closed project is opened by the IDE as a tab and the merge request opens in it; the trust dialog: "Don't Open" gives the balloon without any error, "Trust Project" creates the project and the merge request opens in it.
 
 Not verified: the bridge called right after an IDE start; IDE versions older than 2026.3.
 
@@ -102,5 +107,5 @@ No need to re-evaluate them:
 
 ## Roadmap
 
-- **0.1.7 — the bridge opens a project that is not open yet.** Call `ProjectUtil.openProject(path, null, false)` (public static in `com.intellij.ide.impl.ProjectUtil`; `openProject(Path, OpenProjectTask)` exists as well) off the Netty thread, then open the merge request in the project it returns. Respond at once with `200 {"status":"ok","opening":true}`; an unknown directory answers `404`; a cancelled or failed opening is reported with a balloon.
-- Open questions: the cold start of the IDE; which older IDE versions still have every reflective target.
+- Open questions: the cold start of the IDE; which older IDE versions still have every reflective target (the lookup of the project-opening method tries three shapes and answers `422` when there is none).
+- The bridge only opens projects. Starting an IDE that is not running, and everything about settings, stays with GLMR.

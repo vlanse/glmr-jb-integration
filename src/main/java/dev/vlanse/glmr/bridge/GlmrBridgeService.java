@@ -2,8 +2,10 @@ package dev.vlanse.glmr.bridge;
 
 import com.intellij.ide.plugins.IdeaPluginDescriptor;
 import com.intellij.ide.plugins.PluginManagerCore;
+import com.intellij.notification.Notification;
 import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
+import com.intellij.notification.Notifications;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.PathManager;
@@ -70,19 +72,21 @@ public final class GlmrBridgeService extends RestService {
             return "Parameter 'checkout' must be one of: none, branch, worktree";
         }
 
-        Project project = Projects.findOpen(projectPath);
-        if (project == null) {
-            sendJson(request, context, HttpResponseStatus.CONFLICT,
-                     "{\"error\":" + json("project is not open") + ",\"project\":" + json(projectPath) + "}");
-            return null;
-        }
-
+        GitLabBridge.Request mergeRequest;
         try {
-            GitLabBridge.openMergeRequest(project, iid, checkout, message -> warn(project, message));
+            mergeRequest = GitLabBridge.request(iid, checkout);
         } catch (UnsupportedOperationException e) {
             sendJson(request, context, HttpResponseStatus.UNPROCESSABLE_ENTITY, "{\"error\":" + json(e.getMessage()) + "}");
             return null;
-        } catch (Exception e) {
+        }
+
+        Project project = Projects.findOpen(projectPath);
+        if (project == null) {
+            return openProject(projectPath, mergeRequest, request, context);
+        }
+        try {
+            mergeRequest.open(project, message -> warn(project, message));
+        } catch (RuntimeException e) {
             LOG.warn("glmr bridge: failed to open merge request " + iid, e);
             sendJson(request, context, HttpResponseStatus.INTERNAL_SERVER_ERROR, "{\"error\":" + json(String.valueOf(e)) + "}");
             return null;
@@ -91,6 +95,52 @@ public final class GlmrBridgeService extends RestService {
         activate(project);
         sendJson(request, context, HttpResponseStatus.OK, "{\"status\":\"ok\"}");
         return null;
+    }
+
+    // the project is not open: the IDE opens it the way it does for the user, then the merge request opens in it
+    private String openProject(String projectPath, GitLabBridge.Request mergeRequest, FullHttpRequest request, ChannelHandlerContext context) {
+        Path directory = Projects.directory(projectPath);
+        if (directory == null) {
+            sendJson(request, context, HttpResponseStatus.NOT_FOUND,
+                     "{\"error\":" + json("project directory not found") + ",\"project\":" + json(projectPath) + "}");
+            return null;
+        }
+        if (!Projects.canOpen()) {
+            sendJson(request, context, HttpResponseStatus.UNPROCESSABLE_ENTITY,
+                     "{\"error\":" + json("unsupported IDE version: this IDE cannot open a project from the bridge") + "}");
+            return null;
+        }
+
+        ApplicationManager.getApplication().invokeLater(() -> {
+            Project project = open(directory);
+            if (project == null) {
+                return;
+            }
+            try {
+                mergeRequest.open(project, message -> warn(project, message));
+            } catch (RuntimeException e) {
+                LOG.warn("glmr bridge: failed to open the merge request in the project " + directory, e);
+                warn(project, "The merge request could not be opened: " + e.getMessage());
+            }
+            activate(project);
+        }, ModalityState.defaultModalityState());
+        bringToFront();
+        sendJson(request, context, HttpResponseStatus.OK, "{\"status\":\"ok\",\"opening\":true}");
+        return null;
+    }
+
+    private static Project open(Path directory) {
+        try {
+            Project project = Projects.open(directory);
+            if (project == null) {
+                warn(null, "The project " + directory + " was not opened, so its merge request is not shown.");
+            }
+            return project;
+        } catch (RuntimeException e) {
+            LOG.warn("glmr bridge: the project " + directory + " was not opened", e);
+            warn(null, "The project " + directory + " was not opened: " + e.getMessage());
+            return null;
+        }
     }
 
     private static void activate(Project project) {
@@ -105,16 +155,21 @@ public final class GlmrBridgeService extends RestService {
         bringToFront();
     }
 
-    // everything after the HTTP response happens on the IDE's terms, so this is the only way to reach the user from there
+    // everything after the HTTP response happens on the IDE's terms, so this is the only way to reach the user from there;
+    // without a project the balloon goes to whatever frame is active
     private static void warn(Project project, String message) {
         ApplicationManager.getApplication().invokeLater(() -> {
-            if (project.isDisposed()) {
+            if (project != null && project.isDisposed()) {
                 return;
             }
-            NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
-                    .createNotification(message, NotificationType.WARNING)
-                    .notify(project);
-        }, ModalityState.defaultModalityState(), project.getDisposed());
+            Notification notification = NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
+                    .createNotification(message, NotificationType.WARNING);
+            if (project == null) {
+                Notifications.Bus.notify(notification);
+            } else {
+                notification.notify(project);
+            }
+        }, ModalityState.defaultModalityState());
     }
 
     // a background app cannot take focus on its own on macOS, only LaunchServices can activate it
