@@ -12,6 +12,9 @@ build/
 .idea/
 *.iml
 
+# planning-with-files
+.planning/
+
 # Crashes, dumps and logs
 *.hprof
 hs_err_pid*
