@@ -11,6 +11,7 @@
     <depends>org.jetbrains.plugins.gitlab</depends>
 
     <extensions defaultExtensionNs="com.intellij">
+        <notificationGroup id="GLMR Bridge" displayType="BALLOON"/>
         <httpRequestHandler implementation="dev.vlanse.glmr.bridge.GlmrBridgeService"/>
     </extensions>
 </idea-plugin>

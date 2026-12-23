@@ -12,6 +12,7 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 final class GitLabBridge {
     private static final String PROJECT_VM = "org.jetbrains.plugins.gitlab.mergerequest.ui.GitLabProjectViewModel";
@@ -24,7 +25,25 @@ final class GitLabBridge {
     private GitLabBridge() {
     }
 
-    static void openMergeRequest(Project project, String iid) {
+    enum Checkout {
+        NONE,
+        BRANCH,
+        WORKTREE;
+
+        static Checkout from(String value) {
+            if (value == null || value.isBlank()) {
+                return NONE;
+            }
+            for (Checkout checkout : values()) {
+                if (checkout.name().equalsIgnoreCase(value.trim())) {
+                    return checkout;
+                }
+            }
+            return null;
+        }
+    }
+
+    static void openMergeRequest(Project project, String iid, Checkout checkout, Consumer<String> warnings) {
         ClassLoader loader = GitLabBridge.class.getClassLoader();
         Class<?> projectVmClass = load(loader, PROJECT_VM);
         Object projectVm = project.getService(projectVmClass);
@@ -33,7 +52,7 @@ final class GitLabBridge {
         }
 
         Class<?> function1 = load(loader, FUNCTION1);
-        Opener opener = Opener.create(loader, iid);
+        Opener opener = Opener.create(loader, iid, checkout, warnings);
         Object action = Proxy.newProxyInstance(loader, new Class<?>[]{function1}, (proxy, method, args) -> {
             switch (method.getName()) {
                 case "invoke":
@@ -86,7 +105,7 @@ final class GitLabBridge {
             } else {
                 activate.invoke(projectVm, args);
             }
-            LOG.info("glmr bridge: merge request " + iid + " requested in " + project.getName());
+            LOG.info("glmr bridge: merge request " + iid + " requested in " + project.getName() + " (checkout=" + checkout + ")");
         } catch (IllegalAccessException e) {
             throw unsupported("activateAndAwaitProject is not accessible: " + e);
         } catch (InvocationTargetException e) {
@@ -201,21 +220,26 @@ final class GitLabBridge {
     private static final class Opener {
         private final String iid;
         private final Object unit;
+        private final Consumer<String> warnings;
         private final Method infoAndDiff;
         private final Method details;
         private final Object place;
         private final Method timeline;
+        private final Switcher switcher;
 
-        private Opener(String iid, Object unit, Method infoAndDiff, Method details, Object place, Method timeline) {
+        private Opener(String iid, Object unit, Consumer<String> warnings, Method infoAndDiff, Method details, Object place,
+                       Method timeline, Switcher switcher) {
             this.iid = iid;
             this.unit = unit;
+            this.warnings = warnings;
             this.infoAndDiff = infoAndDiff;
             this.details = details;
             this.place = place;
             this.timeline = timeline;
+            this.switcher = switcher;
         }
 
-        static Opener create(ClassLoader loader, String iid) {
+        static Opener create(ClassLoader loader, String iid, Checkout checkout, Consumer<String> warnings) {
             Class<?> vm = load(loader, CONNECTED_VM);
             Object unit;
             try {
@@ -225,36 +249,103 @@ final class GitLabBridge {
             }
 
             Method infoAndDiff = find(vm, "openMergeRequestInfoAndDiff", 1);
-            if (infoAndDiff != null) {
-                return new Opener(iid, unit, infoAndDiff, null, null, null);
+            Method details = null;
+            Object place = null;
+            Method timeline = null;
+            if (infoAndDiff == null) {
+                details = find(vm, "openMergeRequestDetails", 3);
+                timeline = find(vm, "openMergeRequestTimeline", 2);
+                if (details == null || timeline == null) {
+                    throw unsupported("no way to open a merge request in " + CONNECTED_VM);
+                }
+                place = enumConstant(details.getParameterTypes()[1], "ACTION");
             }
-
-            Method details = find(vm, "openMergeRequestDetails", 3);
-            Method timeline = find(vm, "openMergeRequestTimeline", 2);
-            if (details == null || timeline == null) {
-                throw unsupported("no way to open a merge request in " + CONNECTED_VM);
-            }
-            return new Opener(iid, unit, null, details, enumConstant(details.getParameterTypes()[1], "ACTION"), timeline);
+            return new Opener(iid, unit, warnings, infoAndDiff, details, place, timeline, Switcher.create(vm, checkout));
         }
 
         Object apply(Object connectedVm) {
             try {
-                if (infoAndDiff != null) {
-                    infoAndDiff.invoke(connectedVm, iid);
+                if (switcher.inWorktree(connectedVm, iid, warnings)) {
+                    switcher.worktree.invoke(connectedVm, iid);
                 } else {
-                    ApplicationManager.getApplication().invokeAndWait(() -> {
-                        try {
-                            details.invoke(connectedVm, iid, place, false);
-                            timeline.invoke(connectedVm, iid, false);
-                        } catch (ReflectiveOperationException e) {
-                            throw unwrap(e);
-                        }
-                    }, ModalityState.defaultModalityState());
+                    if (switcher.branch != null && !switcher.isCheckedOut(connectedVm, iid)) {
+                        switcher.branch.invoke(connectedVm, iid);
+                    }
+                    open(connectedVm);
                 }
                 return unit;
             } catch (ReflectiveOperationException e) {
                 throw unwrap(e);
             }
+        }
+
+        private void open(Object connectedVm) throws ReflectiveOperationException {
+            if (infoAndDiff != null) {
+                infoAndDiff.invoke(connectedVm, iid);
+            } else {
+                ApplicationManager.getApplication().invokeAndWait(() -> {
+                    try {
+                        details.invoke(connectedVm, iid, place, false);
+                        timeline.invoke(connectedVm, iid, false);
+                    } catch (ReflectiveOperationException e) {
+                        throw unwrap(e);
+                    }
+                }, ModalityState.defaultModalityState());
+            }
+        }
+    }
+
+    // how the merge request branch gets into a working tree
+    private static final class Switcher {
+        private final Method branch;
+        private final Method worktree;
+        private final Method checkedOut;
+        private final Method canUseWorktree;
+
+        private Switcher(Method branch, Method worktree, Method checkedOut, Method canUseWorktree) {
+            this.branch = branch;
+            this.worktree = worktree;
+            this.checkedOut = checkedOut;
+            this.canUseWorktree = canUseWorktree;
+        }
+
+        static Switcher create(Class<?> vm, Checkout checkout) {
+            if (checkout == Checkout.NONE) {
+                return new Switcher(null, null, null, null);
+            }
+            Method checkedOut = find(vm, "isCheckedOut", 1);
+            if (checkedOut == null) {
+                throw unsupported("isCheckedOut not found in " + CONNECTED_VM);
+            }
+            if (checkout == Checkout.BRANCH) {
+                Method branch = find(vm, "checkoutMergeRequest", 1);
+                if (branch == null) {
+                    throw unsupported("checkoutMergeRequest not found in " + CONNECTED_VM);
+                }
+                return new Switcher(branch, null, checkedOut, null);
+            }
+            Method worktree = find(vm, "checkoutMergeRequestInNewWorktree", 1);
+            Method canUseWorktree = find(vm, "getCanCheckoutInNewWorktree", 0);
+            if (worktree == null || canUseWorktree == null) {
+                throw unsupported("checkoutMergeRequestInNewWorktree not found in " + CONNECTED_VM);
+            }
+            return new Switcher(null, worktree, checkedOut, canUseWorktree);
+        }
+
+        boolean isCheckedOut(Object connectedVm, String iid) throws ReflectiveOperationException {
+            return (boolean) checkedOut.invoke(connectedVm, iid);
+        }
+
+        // a worktree is due when it was asked for, the branch is not the current one and the project can have worktrees
+        boolean inWorktree(Object connectedVm, String iid, Consumer<String> warnings) throws ReflectiveOperationException {
+            if (worktree == null || isCheckedOut(connectedVm, iid)) {
+                return false;
+            }
+            if (!(boolean) canUseWorktree.invoke(connectedVm)) {
+                warnings.accept("Merge request !" + iid + " cannot be opened in a worktree of this project, opening it in the current one instead.");
+                return false;
+            }
+            return true;
         }
     }
 }

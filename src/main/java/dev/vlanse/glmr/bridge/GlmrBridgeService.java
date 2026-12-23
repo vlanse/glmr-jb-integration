@@ -2,6 +2,8 @@ package dev.vlanse.glmr.bridge;
 
 import com.intellij.ide.plugins.IdeaPluginDescriptor;
 import com.intellij.ide.plugins.PluginManagerCore;
+import com.intellij.notification.NotificationGroupManager;
+import com.intellij.notification.NotificationType;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.PathManager;
@@ -35,6 +37,7 @@ import java.nio.file.Paths;
 
 public final class GlmrBridgeService extends RestService {
     private static final String PLUGIN_ID = "dev.vlanse.glmr.bridge";
+    private static final String NOTIFICATION_GROUP = "GLMR Bridge";
     private static final Logger LOG = Logger.getInstance(GlmrBridgeService.class);
 
     @Override
@@ -62,6 +65,10 @@ public final class GlmrBridgeService extends RestService {
         if (iid == null || !iid.matches("[1-9][0-9]{0,9}")) {
             return "Parameter 'iid' must be a merge request number";
         }
+        GitLabBridge.Checkout checkout = GitLabBridge.Checkout.from(getStringParameter("checkout", urlDecoder));
+        if (checkout == null) {
+            return "Parameter 'checkout' must be one of: none, branch, worktree";
+        }
 
         Project project = Projects.findOpen(projectPath);
         if (project == null) {
@@ -71,7 +78,7 @@ public final class GlmrBridgeService extends RestService {
         }
 
         try {
-            GitLabBridge.openMergeRequest(project, iid);
+            GitLabBridge.openMergeRequest(project, iid, checkout, message -> warn(project, message));
         } catch (UnsupportedOperationException e) {
             sendJson(request, context, HttpResponseStatus.UNPROCESSABLE_ENTITY, "{\"error\":" + json(e.getMessage()) + "}");
             return null;
@@ -96,6 +103,18 @@ public final class GlmrBridgeService extends RestService {
             }
         }, ModalityState.defaultModalityState(), project.getDisposed());
         bringToFront();
+    }
+
+    // everything after the HTTP response happens on the IDE's terms, so this is the only way to reach the user from there
+    private static void warn(Project project, String message) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (project.isDisposed()) {
+                return;
+            }
+            NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
+                    .createNotification(message, NotificationType.WARNING)
+                    .notify(project);
+        }, ModalityState.defaultModalityState(), project.getDisposed());
     }
 
     // a background app cannot take focus on its own on macOS, only LaunchServices can activate it
